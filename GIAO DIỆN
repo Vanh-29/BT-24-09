@@ -1,0 +1,277 @@
+# === 💜🌸 NHẬN DIỆN HOA BẰNG CNN — SINGLE IMAGE | SAFE UI ===
+import os, io, json, random, traceback
+import numpy as np, pandas as pd
+from PIL import Image, ImageOps
+import gradio as gr
+import tensorflow as tf
+from tensorflow import keras
+
+# -------- CONFIG --------
+WORKDIR  = "/content/flowers5_workdir"
+MODEL    = os.path.join(WORKDIR, "flowers5_cnn.keras")
+META     = os.path.join(WORKDIR, "meta.json")
+DATA_DIR = "/content/flowers5"
+IMG_SIZE = (224, 224)
+
+# -------- GUARD --------
+missing = []
+if not os.path.exists(MODEL):   missing.append(f"MODEL: {MODEL}")
+if not os.path.exists(META):    missing.append(f"META:  {META}")
+if not os.path.isdir(DATA_DIR): missing.append(f"DATA:  {DATA_DIR}")
+if missing:
+    print("❌ Thiếu tài nguyên:\n- " + "\n- ".join(missing))
+    print("➡️ Hãy đảm bảo cell train đã tạo model/meta và DATA_DIR tồn tại.")
+# Vẫn build UI; nếu thiếu sẽ báo trong debug.
+
+# -------- LOAD-----
+model = None
+class_names = []
+load_err = None
+try:
+    if os.path.exists(MODEL) and os.path.exists(META):
+        model = keras.models.load_model(MODEL, compile=False)
+        with open(META, "r", encoding="utf-8") as f:
+            class_names = json.load(f)["class_names"]
+except Exception as e:
+    load_err = f"{e.__class__.__name__}: {e}\n{traceback.format_exc()}"
+
+NUM_C = len(class_names) if class_names else 0
+
+# -------- INFO CHI TIẾT-------
+FLOWER_INFO = {
+ "Lilly": {
+   "sci":"Lilium spp.", "family":"Liliaceae",
+   "bio":"Cây thân thảo cao 0.6–1.5m, mọc từ củ; hoa to, nhiều màu; ưa sáng nhẹ, đất thoát nước tốt; tuổi thọ hoa cắm 7–14 ngày.",
+   "culture":"Lily trắng: tinh khiết, cao quý • Lily hồng: tình yêu, biết ơn • Lily vàng: hạnh phúc, ấm áp. Ở Á Đông gắn với phúc lộc, sinh sôi.",
+   "price_vnd": 50_000
+ },
+ "Lotus": {
+   "sci":"Nelumbo nucifera", "family":"Nelumbonaceae",
+   "bio":"Thủy sinh; nở thanh khiết dù mọc từ bùn; lá kháng nước; hoa nhiều cánh; hạt/ngó dùng làm thực phẩm; cánh có cấu trúc nano.",
+   "culture":"Quốc hoa Việt Nam • Phật giáo: giác ngộ, thanh tịnh, tái sinh • Biểu tượng kiên cường, vượt khó; xuất hiện trong nghệ thuật, kiến trúc.",
+   "price_vnd": 40_000
+ },
+ "Orchid": {
+   "sci":"Orchidaceae", "family":"Orchidaceae",
+   "bio":">25.000 loài; hoa đối xứng, có cánh môi; đa phần phụ sinh; ưa ẩm thoáng, giá thể thoát nước; giá trị cảnh quan & kinh tế cao.",
+   "culture":"Sang trọng, quý phái, thanh lịch • Ở phương Đông thuộc 'Tứ Quân Tử', tượng trưng phẩm chất quân tử và sự tinh tế.",
+   "price_vnd": 80_000
+ },
+ "Sunflower": {
+   "sci":"Helianthus annuus", "family":"Asteraceae",
+   "bio":"Cây cao 1–3m; hoa vàng to; khi còn non có hiện tượng hướng sáng; hạt giàu dinh dưỡng (thực phẩm, dầu ăn).",
+   "culture":"Niềm tin, hy vọng, lạc quan • Trong tình yêu: thủy chung, kiên định, hướng về điều tích cực • Hay dùng dịp chúc mừng.",
+   "price_vnd": 30_000
+ },
+ "Tulip": {
+   "sci":"Tulipa spp.", "family":"Liliaceae",
+   "bio":"Thân hành; hoa hình chén, nhiều màu; nở mùa xuân; nổi tiếng ở Hà Lan; ưa khí hậu mát; nở 3–7 ngày khi cắm bình.",
+   "culture":"Tulip đỏ: tình yêu nồng cháy • Tulip vàng: hạnh phúc, vui vẻ • Tulip trắng: tinh khiết, tha thứ • Biểu tượng tình yêu hoàn hảo.",
+   "price_vnd": 60_000
+ }
+}
+
+def _info(c):
+    if c in FLOWER_INFO:
+        return FLOWER_INFO[c]
+    # lớp ngoài 5 loài → thông tin mặc định + giá ổn định
+    price = [30000, 40000, 50000, 60000, 80000][abs(hash(c)) % 5]
+    return {
+        "sci": f"{c} (updating)", "family":"—",
+        "bio":"Mô tả sinh học đang cập nhật.",
+        "culture":"Ý nghĩa văn hoá đang cập nhật.",
+        "price_vnd": price
+    }
+
+# -------- HELPERS --------
+def _fmt_vnd(x): 
+    try: return f"{int(x):,}₫".replace(",", ".")
+    except: return "—"
+
+def _to_pil(x):
+    try:
+        if isinstance(x, Image.Image):
+            img = x
+        elif isinstance(x, (bytes, bytearray)):
+            img = Image.open(io.BytesIO(x))
+        elif hasattr(x, "read"):
+            img = Image.open(x)
+        elif isinstance(x, str) and os.path.exists(x):
+            img = Image.open(x)
+        elif isinstance(x, dict) and "name" in x and os.path.exists(x["name"]):
+            img = Image.open(x["name"])
+        else:
+            return None
+        return ImageOps.exif_transpose(img.convert("RGB"))
+    except:
+        return None
+
+def _prep(pil):  # KHÔNG /255 (khớp pipeline bạn đã train)
+    return np.asarray(pil.resize(IMG_SIZE), dtype=np.float32)[None, ...]
+
+def _topk(probs, k):
+    k = max(1, min(int(k), max(1, NUM_C)))
+    idx = np.argpartition(probs, -k)[-k:]
+    idx = idx[np.argsort(-probs[idx])]
+    return [(class_names[i], float(probs[i])) for i in idx]
+
+# -------- Grad-CAM (an toàn, tự tìm conv, có fallback) --------
+def _find_last_conv(m):
+    if m is None: return None
+    conv_types = (tf.keras.layers.Conv2D,
+                  tf.keras.layers.DepthwiseConv2D,
+                  tf.keras.layers.SeparableConv2D)
+    name = None
+    for l in reversed(m.layers):
+        try:
+            if isinstance(l, conv_types):
+                name = l.name
+                break
+            # fallback 4D
+            shp = getattr(l.output, "shape", None)
+            if shp is not None and len(shp) == 4 and name is None:
+                name = l.name
+        except:
+            continue
+    return name
+
+LAST_CONV = _find_last_conv(model)
+
+def grad_cam_image(pil, class_idx, alpha=0.4):
+    try:
+        if model is None or LAST_CONV is None:
+            return pil.resize(IMG_SIZE)
+        gm = keras.Model([model.inputs], [model.get_layer(LAST_CONV).output, model.output])
+        x = _prep(pil)
+        with tf.GradientTape() as tape:
+            conv, preds = gm(x, training=False)
+            score = preds[:, class_idx]
+        grads = tape.gradient(score, conv)
+        weights = tf.reduce_mean(grads, axis=(0, 1, 2))
+        conv = conv[0]
+        heat = tf.reduce_sum(conv * weights, axis=-1)
+        heat = tf.maximum(heat, 0) / (tf.reduce_max(heat) + 1e-8)
+        heat = tf.image.resize(heat[..., None], IMG_SIZE).numpy()[..., 0]
+        base = np.asarray(pil.resize(IMG_SIZE), dtype=np.float32) / 255.0
+        # simple jet
+        r = np.clip(1.5 - np.abs(4*heat - 3), 0, 1)
+        g = np.clip(1.5 - np.abs(4*heat - 2), 0, 1)
+        b = np.clip(1.5 - np.abs(4*heat - 1), 0, 1)
+        jet = np.stack([r, g, b], axis=-1)
+        overlay = np.clip((1 - alpha) * base + alpha * jet, 0, 1)
+        return Image.fromarray((overlay * 255).astype("uint8"))
+    except:
+        return pil.resize(IMG_SIZE)
+
+# -------- DATASET HELPERS --------
+def _list_images_in_class(c, max_n=None):
+    cdir = os.path.join(DATA_DIR, c)
+    if not os.path.isdir(cdir): return []
+    exts = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
+    paths = [os.path.join(cdir, f) for f in os.listdir(cdir) if f.lower().endswith(exts)]
+    random.shuffle(paths)
+    return paths[:max_n] if max_n else paths
+
+def _random_image_path():
+    pool = []
+    for c in class_names:
+        pool.extend(_list_images_in_class(c))
+    return random.choice(pool) if pool else None
+
+# -------- PREDICT ONE --------
+def predict_one(img, topk=3, use_cam=True, debug=False):
+    dbg = []
+    if load_err:
+        dbg.append("LOAD ERROR:\n" + load_err)
+    if model is None or not class_names:
+        return None, None, "❌ Chưa load được model/meta.", None, pd.DataFrame(), [], "\n\n".join(dbg)
+
+    pil = _to_pil(img)
+    if pil is None:
+        dbg.append("Không đọc được ảnh đầu vào.")
+        return None, None, "⚠️ Ảnh không hợp lệ.", None, pd.DataFrame(), [], "\n\n".join(dbg)
+
+    try:
+        probs = model(_prep(pil), training=False).numpy()[0]
+        tk = _topk(probs, topk)
+        best, conf = tk[0]
+        info = _info(best)
+
+        desc_md = (
+            f"### 🌺 **{best}** — **{conf*100:.2f}%**\n"
+            f"**🧪 Tên khoa học:** *{info['sci']}* • **Họ:** *{info['family']}*\n\n"
+            f"**🧬 Đặc điểm sinh học:** {info['bio']}\n\n"
+            f"**🌟 Ý nghĩa & văn hoá:** {info['culture']}\n\n"
+            f"**💵 Giá tham khảo:** {_fmt_vnd(info['price_vnd'])}"
+        )
+
+        df = pd.DataFrame({
+            "Hạng": list(range(1, len(tk)+1)),
+            "Loài": [n for n, _ in tk],
+            "Xác suất (%)": [round(p*100, 2) for _, p in tk],
+            "Giá tham khảo": [_fmt_vnd(_info(n)['price_vnd']) for n, _ in tk],
+        })
+
+        cam = grad_cam_image(pil, class_names.index(best)) if use_cam else None
+
+        # Ảnh tham khảo cùng loài
+        refs = []
+        for p in _list_images_in_class(best, max_n=6):
+            try:
+                refs.append(Image.open(p).convert("RGB").resize((160, 160)))
+            except:
+                continue
+
+        return pil, pil.resize(IMG_SIZE), desc_md, cam, df, refs, "\n\n".join(dbg)
+
+    except Exception as e:
+        dbg.append(f"PREDICT ERROR:\n{e.__class__.__name__}: {e}\n{traceback.format_exc()}")
+        return None, None, "❌ Lỗi khi suy luận.", None, pd.DataFrame(), [], "\n\n".join(dbg)
+
+# -------- PREDICT RANDOM --------
+def predict_random(topk=3, use_cam=True, debug=False):
+    rp = _random_image_path()
+    if rp is None:
+        return None, None, "⚠️ Không tìm thấy ảnh trong DATA_DIR.", None, pd.DataFrame(), [], ""
+    return predict_one(rp, topk, use_cam, debug)
+
+# -------- UI --------
+THEME = gr.themes.Soft(primary_hue="violet", secondary_hue="indigo").set(
+    body_background_fill="linear-gradient(135deg,#eef2ff 0%,#f5f3ff 60%,#faf5ff 100%)"
+)
+
+with gr.Blocks(theme=THEME, title="🌸 Nhận diện hoa bằng CNN") as demo:
+    gr.HTML("<h1 style='text-align:center;margin:8px 0'>🌸 Nhận diện hoa bằng CNN</h1>")
+
+    with gr.Row():
+        with gr.Column(scale=1):
+            inp    = gr.Image(type="pil", sources=["upload","clipboard","webcam"], label="📥 Ảnh vào")
+            topk   = gr.Slider(1, max(3, NUM_C if NUM_C>0 else 3), value=min(3, NUM_C if NUM_C>0 else 3), step=1, label="🔝 Top-K")
+            usecam = gr.Checkbox(True, label="🔥 Bật Grad-CAM")
+            dbg_on = gr.Checkbox(False, label="🛠 Hiện debug (khi lỗi)")
+            with gr.Row():
+                btn_predict = gr.Button("🔮 Nhận diện", variant="primary")
+                btn_random  = gr.Button("🎲 Ngẫu nhiên (từ tập train)")
+        with gr.Column(scale=1):
+            out_inp  = gr.Image(label="🖼️ Ảnh gốc")
+            out_norm = gr.Image(label="🧩 Ảnh 224×224")
+            out_desc = gr.Markdown()
+            out_cam  = gr.Image(label="🔥 Grad-CAM")
+            out_df   = gr.Dataframe(label="📊 Top-K", interactive=False)
+            out_refs = gr.Gallery(label="📚 Ảnh tham khảo", columns=6, height="auto")
+            out_dbg  = gr.Textbox(label="🛠 Debug", interactive=False, max_lines=12, visible=False)
+
+    def _wrap_predict(img, k, cam, dbg):
+        a,b,c,d,e,f,log = predict_one(img, int(k), bool(cam), bool(dbg))
+        return a,b,c,d,e,f, (gr.update(visible=True), log) if dbg else (gr.update(visible=False), "")
+
+    def _wrap_random(k, cam, dbg):
+        a,b,c,d,e,f,log = predict_random(int(k), bool(cam), bool(dbg))
+        return a,b,c,d,e,f, (gr.update(visible=True), log) if dbg else (gr.update(visible=False), "")
+
+    btn_predict.click(_wrap_predict, [inp, topk, usecam, dbg_on],
+                      [out_inp, out_norm, out_desc, out_cam, out_df, out_refs, out_dbg])
+    btn_random.click(_wrap_random,   [topk, usecam, dbg_on],
+                      [out_inp, out_norm, out_desc, out_cam, out_df, out_refs, out_dbg])
+
+demo.launch(share=True, debug=False, show_api=False)
