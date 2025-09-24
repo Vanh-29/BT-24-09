@@ -1,0 +1,155 @@
+# === TRAIN (LITE+STRONG) — MobileNetV2 • 160x160 • HEAD→FT dài hơi • Save to Drive ===
+import os, json, math, pathlib, datetime, random, gc
+import numpy as np, tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import layers
+
+# ---------------- 0) CONFIG ----------------
+DATA_DIR   = "/content/flowers5/flowers"   # 5 class: daisy/dandelion/rose/sunflower/tulip
+IMG_SIZE   = (160, 160)                    # ↓ nhỏ hơn 224 → nhanh & ít RAM hơn
+BATCH      = 32                            # ↓ giảm OOM
+SEED       = 1337
+EPOCHS_HEAD= 25                            # học head kỹ
+EPOCHS_FT  = 120                           # fine-tune dài hơi (có EarlyStopping)
+LABEL_SMOOTH = 0.06                        # mượt nhãn (dùng CategoricalCrossentropy)
+
+# Save to Google Drive (timestamped run dir)
+from google.colab import drive
+try: drive.mount("/content/drive")
+except: pass
+RUN_ROOT = "/content/drive/MyDrive/flowers5_runs"
+RUN_DIR  = os.path.join(RUN_ROOT, f"mbv2_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}")
+os.makedirs(RUN_DIR, exist_ok=True)
+MODEL_PATH = os.path.join(RUN_DIR, "flowers5_mbv2.keras")
+META_PATH  = os.path.join(RUN_DIR, "meta.json")
+LOG_CSV    = os.path.join(RUN_DIR, "train_log.csv")
+
+# Seeds
+random.seed(SEED); np.random.seed(SEED); tf.random.set_seed(SEED)
+
+# Mixed precision (nếu GPU hỗ trợ)
+try:
+    from tensorflow.keras import mixed_precision
+    mixed_precision.set_global_policy("mixed_float16")
+    MIXED = True
+except Exception:
+    MIXED = False
+
+# ---------------- 1) DATA ----------------
+if not os.path.isdir(DATA_DIR):
+    raise FileNotFoundError(f"Không thấy DATA_DIR: {DATA_DIR}")
+
+train_raw = tf.keras.utils.image_dataset_from_directory(
+    DATA_DIR, validation_split=0.2, subset="training",
+    seed=SEED, image_size=IMG_SIZE, batch_size=BATCH, shuffle=True, label_mode="int")
+val_raw = tf.keras.utils.image_dataset_from_directory(
+    DATA_DIR, validation_split=0.2, subset="validation",
+    seed=SEED, image_size=IMG_SIZE, batch_size=BATCH, shuffle=False, label_mode="int")
+
+class_names = train_raw.class_names
+num_classes = len(class_names)
+with open(META_PATH, "w", encoding="utf-8") as f:
+    json.dump({"class_names": class_names, "img_size": IMG_SIZE, "arch": "MobileNetV2"}, f, ensure_ascii=False, indent=2)
+
+# Augment (vừa phải nhưng đa dạng)
+augment = keras.Sequential([
+    layers.RandomFlip("horizontal"),
+    layers.RandomRotation(0.15),
+    layers.RandomZoom(0.20, 0.20),
+    layers.RandomContrast(0.15),
+    layers.RandomTranslation(0.08, 0.08),
+], name="aug")
+
+# Preprocess MobileNetV2 (ngoài model → tránh lỗi Lambda khi load)
+from tensorflow.keras.applications import mobilenet_v2
+def map_train(x, y):
+    x = augment(x, training=True)
+    return mobilenet_v2.preprocess_input(x), tf.one_hot(y, num_classes)  # one-hot để dùng label_smoothing
+def map_val(x, y):
+    return mobilenet_v2.preprocess_input(x), tf.one_hot(y, num_classes)
+
+AUTO = tf.data.AUTOTUNE
+# Không .cache() để tiết kiệm RAM, chỉ prefetch
+train_ds = train_raw.map(map_train, num_parallel_calls=AUTO).prefetch(AUTO)
+val_ds   = val_raw.map(map_val,   num_parallel_calls=AUTO).prefetch(AUTO)
+
+# Class weights (nếu lệch lớp)
+def count_per_class(root, classes):
+    counts = []
+    for c in classes:
+        p = pathlib.Path(root) / c
+        counts.append(sum(1 for f in p.iterdir() if f.is_file()))
+    return counts
+raw_counts = count_per_class(DATA_DIR, class_names)
+avg = sum(raw_counts)/num_classes
+class_weights = {i: float(avg / max(raw_counts[i],1)) for i in range(num_classes)}
+print("📊 Ảnh/lớp:", dict(zip(class_names, raw_counts)))
+print("⚖️ Class weights:", class_weights)
+
+# ---------------- 2) MODEL ----------------
+base = keras.applications.MobileNetV2(include_top=False, weights="imagenet",
+                                      input_shape=IMG_SIZE+(3,))
+base.trainable = False
+
+inp = layers.Input(shape=IMG_SIZE+(3,))
+x = base(inp, training=False)
+x = layers.GlobalAveragePooling2D()(x)
+x = layers.Dropout(0.35)(x)
+x = layers.Dense(512, activation="relu", kernel_regularizer=keras.regularizers.l2(1e-5))(x)
+x = layers.Dropout(0.35)(x)
+out = layers.Dense(num_classes, activation="softmax", dtype="float32")(x)  # float32 để ổn định mixed-precision
+model = keras.Model(inp, out)
+model.summary()
+
+# Optimizer (AdamW nếu có, fallback Adam)
+try:
+    from tensorflow.keras.optimizers import AdamW
+    OPT_HEAD = AdamW(learning_rate=3e-4, weight_decay=1e-4)
+    OPT_FT   = AdamW(learning_rate=1e-5, weight_decay=1e-5)
+except Exception:
+    OPT_HEAD = keras.optimizers.Adam(3e-4)
+    OPT_FT   = keras.optimizers.Adam(1e-5)
+
+# Loss/metrics (label smoothing an toàn)
+loss_fn = keras.losses.CategoricalCrossentropy(label_smoothing=LABEL_SMOOTH)
+metrics = ["accuracy", keras.metrics.TopKCategoricalAccuracy(k=3)]
+
+# ---------------- 3) CALLBACKS ----------------
+ckpt   = keras.callbacks.ModelCheckpoint(MODEL_PATH, monitor="val_accuracy", mode="max", save_best_only=True, verbose=1)
+early  = keras.callbacks.EarlyStopping(monitor="val_accuracy", mode="max", patience=12, restore_best_weights=True)
+plateau= keras.callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=3, min_lr=1e-6, verbose=1)
+csvlog = keras.callbacks.CSVLogger(LOG_CSV, append=True)
+
+def cosine_lr(epoch, base_lr, min_lr=1e-5, T=10):
+    return min_lr + 0.5*(base_lr-min_lr)*(1+math.cos(math.pi*(epoch%T)/T))
+cos_head = keras.callbacks.LearningRateScheduler(lambda e, lr: cosine_lr(e, 3e-4), verbose=0)
+cos_ft   = keras.callbacks.LearningRateScheduler(lambda e, lr: cosine_lr(e, 1e-5), verbose=0)
+
+# ---------------- 4) TRAIN — HEAD ----------------
+model.compile(optimizer=OPT_HEAD, loss=loss_fn, metrics=metrics)
+print("🧠 Train HEAD…")
+model.fit(train_ds, validation_data=val_ds, epochs=EPOCHS_HEAD,
+          class_weight=class_weights, callbacks=[ckpt, early, plateau, csvlog, cos_head], verbose=1)
+
+# ---------------- 5) TRAIN — FINE-TUNE ----------------
+base.trainable = True
+# khoá nhẹ tầng thấp
+for l in base.layers[:80]:
+    l.trainable = False
+
+model.compile(optimizer=OPT_FT, loss=loss_fn, metrics=metrics)
+print("🔧 Fine-tune…")
+model.fit(train_ds, validation_data=val_ds, epochs=EPOCHS_FT,
+          class_weight=class_weights, callbacks=[ckpt, early, plateau, csvlog, cos_ft], verbose=1)
+
+# ---------------- 6) SAVE + EVAL ----------------
+model.save(MODEL_PATH)
+print("✅ Saved model to:", MODEL_PATH)
+print("✅ Meta:", META_PATH)
+print("✅ Log CSV:", LOG_CSV)
+
+val_loss, val_acc, val_top3 = model.evaluate(val_ds, verbose=0)
+print(f"✅ Val → loss={val_loss:.4f} | acc={val_acc:.4f} | top3={val_top3:.4f}")
+
+# Clean small things
+gc.collect(); tf.keras.backend.clear_session()
